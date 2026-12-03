@@ -9,10 +9,18 @@ import sqlite3
 
 from flask import Flask, g, jsonify, request
 
+from werkzeug.security import generate_password_hash, check_password_hash
+
 DATABASE = "recipes.db"
 
 app = Flask(__name__)
 
+def hash_password(plain_password: str) -> str:
+    return generate_password_hash(plain_password, method="pbkdf2:sha256")
+
+
+def verify_password(stored_hash: str, candidate_password: str) -> bool:
+    return check_password_hash(stored_hash, candidate_password)
 
 def get_db():
     if "db" not in g:
@@ -86,6 +94,38 @@ def create_recipe():
     return jsonify(recipe_to_dict(row)), 201
 
 
+@app.post("/register")
+def register():
+    data = request.get_json(silent=True)
+
+    # 1. must have a JSON body
+    if not data:
+        return jsonify({"error": "JSON body with username and password is required"}), 400
+
+    username = data.get("username")
+    password = data.get("password")
+
+    # 2. both fields must be non-empty strings
+    if (
+        not isinstance(username, str) or not username.strip()
+        or not isinstance(password, str) or not password.strip()
+    ):
+        return jsonify({"error": "username and password are required"}), 400
+
+    db = get_db()
+    try:
+        cur = db.execute(
+            "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+            (username, hash_password(password)),
+        )
+        db.commit()
+    except sqlite3.IntegrityError:
+        # we'll tune this to 409 in the next step
+        return jsonify({"error": "username already exists"}), 409
+
+    return jsonify({"username": username}), 201
+
+
 @app.patch("/recipes/<int:recipe_id>")
 def update_recipe(recipe_id):
     data = request.get_json(silent=True)
@@ -129,4 +169,11 @@ def delete_recipe(recipe_id):
 
 
 if __name__ == "__main__":
+    # Temporary test of hashing utilities
+    test_password = "secret123"
+    stored_hash = hash_password(test_password)
+    print("Test stored hash:", stored_hash)
+    print("Correct password check:", verify_password(stored_hash, "secret123"))
+    print("Wrong password check:", verify_password(stored_hash, "secret124"))
+
     app.run(debug=True)
