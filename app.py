@@ -5,11 +5,19 @@ and it trusts everyone. There is no authentication and no authorization yet.
 That is the point: you will add both, lesson by lesson, in Units 2 and 3.
 """
 
-import sqlite3
+import sqlite3, os
 
 from flask import Flask, g, jsonify, request
 
 from werkzeug.security import generate_password_hash, check_password_hash
+
+from datetime import datetime, timedelta, timezone
+
+from dotenv import load_dotenv
+import jwt
+
+load_dotenv()
+JWT_SECRET = os.getenv("JWT_SECRET")
 
 DATABASE = "recipes.db"
 
@@ -70,9 +78,28 @@ def get_recipe(recipe_id):
 
 @app.post("/recipes")
 def create_recipe():
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        return jsonify({"error": "Authorization header with Bearer token required"}), 401
+
+    token = auth_header.split(" ", 1)[1]
+
+    # 1) verify the token
+    try:
+        claims = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+    except jwt.ExpiredSignatureError:
+        return jsonify({"error": "token expired, please log in again"}), 401
+    except jwt.InvalidTokenError:
+        return jsonify({"error": "invalid token"}), 401
+
+    user_id = claims.get("sub")
+
+    # 2) read and validate body
     data = request.get_json(silent=True)
     if not data or not data.get("title") or not data.get("ingredients"):
         return jsonify({"error": "title and ingredients are required"}), 400
+
+    # 3) DB work
     db = get_db()
     try:
         cur = db.execute(
@@ -88,11 +115,58 @@ def create_recipe():
         db.commit()
     except sqlite3.IntegrityError:
         return jsonify({"error": "a recipe with that title already exists"}), 409
+
     row = db.execute(
         "SELECT * FROM recipes WHERE id = ?", (cur.lastrowid,)
     ).fetchone()
     return jsonify(recipe_to_dict(row)), 201
 
+@app.put("/recipes/<int:recipe_id>")
+def update_recipe(recipe_id):
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        return jsonify({"error": "Authorization header with Bearer token required"}), 401
+
+    token = auth_header.split(" ", 1)[1]
+
+    try:
+        claims = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+    except jwt.InvalidTokenError:
+        return jsonify({"error": "invalid or expired token"}), 401
+
+    user_id = claims.get("sub")
+    data = request.get_json(silent=True)
+    if not data:
+        return jsonify({"error": "JSON body required"}), 400
+
+    db = get_db()
+    try:
+        db.execute(
+            """
+            UPDATE recipes
+            SET title = COALESCE(?, title),
+                ingredients = COALESCE(?, ingredients),
+                instructions = COALESCE(?, instructions),
+                is_public = COALESCE(?, is_public)
+            WHERE id = ?
+            """,
+            (
+                data.get("title"),
+                data.get("ingredients"),
+                data.get("instructions"),
+                1 if data.get("is_public") is True else 0 if data.get("is_public") is False else None,
+                recipe_id,
+            ),
+        )
+        db.commit()
+    except sqlite3.IntegrityError:
+        return jsonify({"error": "a recipe with that title already exists"}), 409
+
+    row = db.execute("SELECT * FROM recipes WHERE id = ?", (recipe_id,)).fetchone()
+    if row is None:
+        return jsonify({"error": "recipe not found"}), 404
+
+    return jsonify(recipe_to_dict(row)), 200
 
 @app.post("/register")
 def register():
@@ -129,7 +203,7 @@ def register():
 @app.post("/login")
 def login():
     data = request.get_json()
-    
+
     username = data.get("username") if data else None
     password = data.get("password") if data else None
 
@@ -154,11 +228,19 @@ def login():
         return jsonify({"error": "Invalid credentials"}), 401
 
     # success: return authenticated identity
-    return jsonify({"username": user["username"]}), 200
+    user_id = user["id"]
+
+    payload = {
+        "sub": str(user_id), #make sure user_id is the DB id
+        "exp": datetime.utcnow() + timedelta(seconds=15)
+    }
+
+    token = jwt.encode(payload, JWT_SECRET, algorithm="HS256")
+    return jsonify({"token": token}), 200
 
 
 @app.patch("/recipes/<int:recipe_id>")
-def update_recipe(recipe_id):
+def partial_update_recipe(recipe_id):
     data = request.get_json(silent=True)
     if not data:
         return jsonify({"error": "a JSON body is required"}), 400
@@ -191,13 +273,25 @@ def update_recipe(recipe_id):
 
 @app.delete("/recipes/<int:recipe_id>")
 def delete_recipe(recipe_id):
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        return jsonify({"error": "Authorization header with Bearer token required"}), 401
+
+    token = auth_header.split(" ", 1)[1]
+
+    try:
+        claims = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+    except jwt.InvalidTokenError:
+        return jsonify({"error": "invalid or expired token"}), 401
+
+    user_id = claims.get("sub")
+
     db = get_db()
     cur = db.execute("DELETE FROM recipes WHERE id = ?", (recipe_id,))
     db.commit()
     if cur.rowcount == 0:
         return jsonify({"error": "recipe not found"}), 404
     return "", 204
-
 
 if __name__ == "__main__":
     # Temporary test of hashing utilities
