@@ -83,7 +83,7 @@ def create_recipe():
         return jsonify({"error": "Authorization header with Bearer token required"}), 401
 
     token = auth_header.split(" ", 1)[1]
-
+        
     # 1) verify the token
     try:
         claims = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
@@ -92,30 +92,32 @@ def create_recipe():
     except jwt.InvalidTokenError:
         return jsonify({"error": "invalid token"}), 401
 
-    user_id = claims.get("sub")
-
+    user_id = int(claims.get("sub"))  # 👈 make sure this is an int
+    
     # 2) read and validate body
     data = request.get_json(silent=True)
     if not data or not data.get("title") or not data.get("ingredients"):
         return jsonify({"error": "title and ingredients are required"}), 400
-
+    
     # 3) DB work
     db = get_db()
     try:
         cur = db.execute(
-            "INSERT INTO recipes (title, ingredients, instructions, is_public)"
-            " VALUES (?, ?, ?, ?)",
+            # 👇 add owner_id column
+            "INSERT INTO recipes (title, ingredients, instructions, is_public, owner_id)"
+            " VALUES (?, ?, ?, ?, ?)",
             (
                 data["title"],
                 data["ingredients"],
                 data.get("instructions", ""),
                 1 if data.get("is_public", True) else 0,
+                user_id,  # 👈 stamp owner here
             ),
         )
         db.commit()
     except sqlite3.IntegrityError:
         return jsonify({"error": "a recipe with that title already exists"}), 409
-
+        
     row = db.execute(
         "SELECT * FROM recipes WHERE id = ?", (cur.lastrowid,)
     ).fetchone()
@@ -134,17 +136,32 @@ def update_recipe(recipe_id):
     except jwt.InvalidTokenError:
         return jsonify({"error": "invalid or expired token"}), 401
 
-    user_id = claims.get("sub")
+    user_id = int(claims.get("sub"))
+    role = claims.get("role")
+
     data = request.get_json(silent=True)
     if not data:
         return jsonify({"error": "JSON body required"}), 400
 
     db = get_db()
+
+    # 1) Load recipe and check ownership
+    cur = db.execute("SELECT owner_id FROM recipes WHERE id = ?", (recipe_id,))
+    row = cur.fetchone()
+    if row is None:
+        return jsonify({"error": "recipe not found"}), 404
+
+    owner_id = row["owner_id"]  # or row[0], depending on your row_factory
+
+    if owner_id != user_id and role != "admin":
+        return jsonify({"error": "forbidden: you do not own this recipe"}), 403
+
+    # 2) Perform the update
     try:
         db.execute(
             """
             UPDATE recipes
-            SET title = COALESCE(?, title),
+            SET title = COALESCE(?, title), 
                 ingredients = COALESCE(?, ingredients),
                 instructions = COALESCE(?, instructions),
                 is_public = COALESCE(?, is_public)
@@ -229,10 +246,12 @@ def login():
 
     # success: return authenticated identity
     user_id = user["id"]
+    role = user["role"]
 
     payload = {
         "sub": str(user_id), #make sure user_id is the DB id
-        "exp": datetime.utcnow() + timedelta(seconds=15)
+        "role": role,
+        "exp": datetime.utcnow() + timedelta(hours=1)
     }
 
     token = jwt.encode(payload, JWT_SECRET, algorithm="HS256")
@@ -284,13 +303,26 @@ def delete_recipe(recipe_id):
     except jwt.InvalidTokenError:
         return jsonify({"error": "invalid or expired token"}), 401
 
-    user_id = claims.get("sub")
+    user_id = int(claims.get("sub"))
+    role = claims.get("role")
 
     db = get_db()
+
+    # 1) Load the recipe first
+    cur = db.execute("SELECT owner_id FROM recipes WHERE id = ?", (recipe_id,))
+    row = cur.fetchone()
+    if row is None:
+        return jsonify({"error": "recipe not found"}), 404
+
+    owner_id = row["owner_id"]  # or row[0], depending on your row_factory
+
+    # 2) Check ownership
+    if owner_id != user_id and role !="admin":
+        return jsonify({"error": "forbidden: you do not own this recipe"}), 403
+
+    # 3) Only now delete
     cur = db.execute("DELETE FROM recipes WHERE id = ?", (recipe_id,))
     db.commit()
-    if cur.rowcount == 0:
-        return jsonify({"error": "recipe not found"}), 404
     return "", 204
 
 if __name__ == "__main__":
