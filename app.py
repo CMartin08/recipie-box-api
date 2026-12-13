@@ -6,15 +6,38 @@ That is the point: you will add both, lesson by lesson, in Units 2 and 3.
 """
 
 import sqlite3, os
-
 from flask import Flask, g, jsonify, request
-
 from werkzeug.security import generate_password_hash, check_password_hash
-
 from datetime import datetime, timedelta, timezone
-
 from dotenv import load_dotenv
 import jwt
+import functools
+
+def token_required(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        auth_header = request.headers.get("Authorization", "")
+        if not auth_header.startswith("Bearer "):
+            return jsonify({"error": "Authorization header with Bearer token required"}), 401
+
+        token = auth_header.split(" ", 1)[1]
+
+        try:
+            claims = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
+        except jwt.ExpiredSignatureError:
+            return jsonify({"error": "token expired, please log in again"}), 401
+        except jwt.InvalidTokenError:
+            return jsonify({"error": "invalid token"}), 401
+
+        current_user = {
+            "id": int(claims.get("sub")),
+            "role": claims.get("role"),
+        }
+
+        # 👇 key line
+        return fn(current_user, *args, **kwargs)
+
+    return wrapper
 
 load_dotenv()
 JWT_SECRET = os.getenv("JWT_SECRET")
@@ -77,22 +100,9 @@ def get_recipe(recipe_id):
 
 
 @app.post("/recipes")
-def create_recipe():
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
-        return jsonify({"error": "Authorization header with Bearer token required"}), 401
-
-    token = auth_header.split(" ", 1)[1]
-        
-    # 1) verify the token
-    try:
-        claims = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
-    except jwt.ExpiredSignatureError:
-        return jsonify({"error": "token expired, please log in again"}), 401
-    except jwt.InvalidTokenError:
-        return jsonify({"error": "invalid token"}), 401
-
-    user_id = int(claims.get("sub"))  # 👈 make sure this is an int
+@token_required
+def create_recipe(current_user):
+    user_id = current_user["id"]
     
     # 2) read and validate body
     data = request.get_json(silent=True)
@@ -289,22 +299,11 @@ def partial_update_recipe(recipe_id):
     ).fetchone()
     return jsonify(recipe_to_dict(row))
 
-
 @app.delete("/recipes/<int:recipe_id>")
-def delete_recipe(recipe_id):
-    auth_header = request.headers.get("Authorization", "")
-    if not auth_header.startswith("Bearer "):
-        return jsonify({"error": "Authorization header with Bearer token required"}), 401
-
-    token = auth_header.split(" ", 1)[1]
-
-    try:
-        claims = jwt.decode(token, JWT_SECRET, algorithms=["HS256"])
-    except jwt.InvalidTokenError:
-        return jsonify({"error": "invalid or expired token"}), 401
-
-    user_id = int(claims.get("sub"))
-    role = claims.get("role")
+@token_required
+def delete_recipe(current_user, recipe_id):
+    user_id = current_user["id"]
+    role = current_user["role"]
 
     db = get_db()
 
@@ -321,7 +320,7 @@ def delete_recipe(recipe_id):
         return jsonify({"error": "forbidden: you do not own this recipe"}), 403
 
     # 3) Only now delete
-    cur = db.execute("DELETE FROM recipes WHERE id = ?", (recipe_id,))
+    db.execute("DELETE FROM recipes WHERE id = ?", (recipe_id,))
     db.commit()
     return "", 204
 
